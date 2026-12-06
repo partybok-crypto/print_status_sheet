@@ -228,12 +228,43 @@ function closerSourceDate_(dateObj) {
   return dateObj;
 }
 
+// ---- 일정표 보관본 ----
+// 일정표 「주차별 쉬프트」 탭은 일요일이 끝나기 전에 다음 주로 바뀌는 일이 있다(12/06 일요일 현황지의 마감자가 비었던 원인).
+// 그러면 지난 주 블록은 시트에서 사라진다. 그래서 일정표를 읽을 수 있을 때 날짜별로 따로 저장해 두고(PropertiesService),
+// 시트에서 그날 블록을 못 찾을 때만 그 보관본을 쓴다. 시트에 그날 블록이 있으면 항상 시트가 우선이고 보관본도 따라 바뀐다.
+const SNAP_KEEP_DAYS = 45;
+function snapKey_(kind, iso) { return "snap:" + kind + ":" + iso; }
+function snapGet_(kind, iso) {
+  try { var v = PropertiesService.getScriptProperties().getProperty(snapKey_(kind, iso)); return v ? JSON.parse(v) : null; } catch (e) { return null; }
+}
+// val이 비었거나 null이면 보관본을 지운다(시트에 그날 블록은 있는데 그 포지션이 없어진 경우).
+function snapPut_(kind, iso, val) {
+  try {
+    var props = PropertiesService.getScriptProperties(), key = snapKey_(kind, iso);
+    if (!val || !val.length) { if (props.getProperty(key) !== null) props.deleteProperty(key); return; }
+    var str = JSON.stringify(val);
+    if (props.getProperty(key) !== str) props.setProperty(key, str);
+  } catch (e) {}
+}
+function snapPrune_() {
+  try {
+    var props = PropertiesService.getScriptProperties(), all = props.getKeys();
+    var limit = toIsoDate_(new Date(Date.now() - SNAP_KEEP_DAYS * 86400000));
+    all.forEach(function (k) {
+      var m = /^snap:[a-z]:(\d{4}-\d{2}-\d{2})$/.exec(k);
+      if (m && m[1] < limit) props.deleteProperty(k);
+    });
+  } catch (e) {}
+}
+
 function getClosers_(dateObj, force) {
-  var src = closerSourceDate_(dateObj);
-  var cache = null, ckey = "closers:" + toIsoDate_(src);
+  var src = closerSourceDate_(dateObj), iso = toIsoDate_(src);
+  var cache = null, ckey = "closers:" + iso;
   try { cache = CacheService.getScriptCache(); var hit = force ? null : cache.get(ckey); if (hit) return JSON.parse(hit); } catch (e0) {}
-  var found = [];
-  try { found = getClosersUncached_(src); } catch (e1) { found = []; }
+  var found = null;
+  try { found = getClosersUncached_(src); } catch (e1) { found = null; }
+  if (found === null) { var snap = snapGet_("c", iso); found = snap || []; } // 시트에 그날 블록이 없으면 보관본
+  else snapPut_("c", iso, found);                                          // 있으면 보관본도 최신으로
   // 못 찾은 날도 10분 기억해 매번 다시 읽지 않는다.
   try { cache.put(ckey, JSON.stringify(found), found.length ? SCHEDULE_CACHE_FOUND_SEC : SCHEDULE_CACHE_EMPTY_SEC); } catch (e2) {}
   return found;
@@ -252,7 +283,10 @@ function getOpener_(dateObj, force) {
   var res = { date: toIsoDate_(od), weekday: weekdayOfDate_(od), names: [] };
   var cache = null, ckey = "opener:" + res.date;
   try { cache = CacheService.getScriptCache(); var hit = force ? null : cache.get(ckey); if (hit) { res.names = JSON.parse(hit); return res; } } catch (e0) {}
-  try { res.names = positionNamesIn_(scheduleValues_(true), od, "오픈") || []; } catch (e1) { res.names = []; }
+  var live = null;
+  try { live = positionNamesIn_(scheduleValues_(true), od, "오픈"); } catch (e1) { live = null; }
+  if (live === null) { var snap = snapGet_("o", res.date); res.names = snap || []; }
+  else { res.names = live; snapPut_("o", res.date, live); }
   try { cache.put(ckey, JSON.stringify(res.names), res.names.length ? SCHEDULE_CACHE_FOUND_SEC : SCHEDULE_CACHE_EMPTY_SEC); } catch (e2) {}
   return res;
 }
@@ -264,13 +298,16 @@ function warmStatusCaches() {
   if (hour < 6 || hour > 22) return "skip";
   var base = parseIsoDate_(Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd"));
   var out = [];
-  [0, 1].forEach(function (add) {
+  // 오늘~8일 뒤까지 마감 담당·오픈자를 읽어 보관본에도 저장한다(일정표가 일찍 다음 주로 바뀌어도 지난 날짜가 남게).
+  for (var add = 0; add <= 8; add++) {
     var d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + add);
     var c = getClosers_(d, true);
-    var w = getFirstWorkerName_(washDateOf_(d), true);
     var o = getOpener_(d, true);
-    out.push(toIsoDate_(d) + " 마감 " + c.length + "명, 오픈 " + (o.names.join(",") || "-") + ", 작성자 " + (w || "-"));
-  });
+    var w = "";
+    if (add <= 1) w = getFirstWorkerName_(washDateOf_(d), true);
+    if (add <= 1) out.push(toIsoDate_(d) + " 마감 " + c.length + "명, 오픈 " + (o.names.join(",") || "-") + ", 작성자 " + (w || "-"));
+  }
+  if (hour === 6) snapPrune_();
   return out.join(" / ");
 }
 
@@ -311,7 +348,8 @@ function setupWarmCacheTrigger() {
 // 이번 주 일정표(탭 위쪽)에서만 찾는다 — 탭 전체 읽기는 몇 초 걸려 현황지 조회가 10초 제한을 넘길 수 있다.
 function getClosersUncached_(dateObj) {
   var names = closerNamesIn_(scheduleValues_(true), dateObj);
-  if (!names || !names.length) return [];
+  if (names === null) return null;       // 시트에 그날 블록이 없다
+  if (!names.length) return [];          // 블록은 있는데 마감 포지션이 없다
   return attachPhones_(names);
 }
 
