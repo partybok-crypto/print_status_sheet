@@ -1287,7 +1287,7 @@
 
   function hideInlineError() { inlineError.classList.remove('show'); }
   function showInlineError(msg) { inlineErrorText.textContent = msg; inlineError.classList.add('show'); }
-  btnRetry.addEventListener('click', function () { loadDayData(true); });
+  btnRetry.addEventListener('click', function () { loadDayData(true, true); });
 
   var connState = { kind: 'pending', key: 'connPending' };
   // 위쪽 상태 글자: 마지막으로 시트를 불러온 시각(초록 3분 이내 / 주황 3분 넘음 / 빨강 실패)
@@ -1347,7 +1347,8 @@
     if (!rc || !rc.__at || Date.now() - rc.__at >= 180000) loadDayData(true);
   });
 
-  function loadDayData(force) {
+  // force: 캐시를 무시하고 다시 불러옴. fresh: 서버가 기억해 둔 응답도 건너뛰고 시트를 새로 읽음(인쇄 직전·다시 시도).
+  function loadDayData(force, fresh) {
     var dateIso = isoDate(state.selectedDate);
     var weekday = state.weekday;
 
@@ -1367,10 +1368,25 @@
     // 포장수량·출력본은 현황지 데이터와 상관없이 조회되므로 같이 출발시킨다(순서대로 기다리면 느려 보임).
     state.prefetch = { date: dateIso, snap: loadSnapshot(dateIso), packed: loadPackedCount(dateIso) };
 
+    // 처음 열 때 기다리지 않게: 이 날짜로 지난번에 불러온 데이터(36시간 이내)가 있으면 먼저 바로 보여 주고, 뒤에서 새로 불러와 바꾼다.
+    // 불러온 시각(__at)을 지난번 시각으로 두므로 3분이 넘은 것으로 보여, 인쇄를 누르면 반드시 새로 불러온 뒤에 인쇄한다.
+    if (!force && !(rc && rc.__at)) {
+      try {
+        var lg0 = JSON.parse(localStorage.getItem('ps_lastgood_' + dateIso) || 'null');
+        if (lg0 && lg0.data && lg0.data.requestedDate === dateIso && Date.now() - lg0.at < 36 * 3600 * 1000) {
+          lg0.data.__at = lg0.at; state.rawCache[dateIso] = lg0.data;
+          var pfKeep = state.prefetch;
+          applyRawData(lg0.data, dateIso);
+          state.prefetch = pfKeep; // 곧 진짜 데이터가 오면 같은 조회를 다시 하지 않게
+          setConn('stale', 'connStale', { time: hhmm(lg0.at) });
+        }
+      } catch (eSwr) {}
+    }
+
     // Apps Script가 가끔 응답 없이 멈춘다 - 오래 기다리지 말고 짧게 끊고 다시 요청한다(보통 두 번째는 바로 된다).
     var ATTEMPT_TIMEOUTS = [15000, 15000, 20000]; // 일정표(마감 담당·작성자)를 처음 읽으면 8~10초 걸려 10초로는 자주 끊겼다
     function fetchWithRetry(i) {
-      return callGAS({ action: 'getData', weekday: weekday, date: dateIso }, ATTEMPT_TIMEOUTS[i])
+      return callGAS({ action: 'getData', weekday: weekday, date: dateIso, fresh: !!fresh }, ATTEMPT_TIMEOUTS[i])
         .catch(function (err) {
           if (i + 1 >= ATTEMPT_TIMEOUTS.length || isoDate(state.selectedDate) !== dateIso) throw err;
           return fetchWithRetry(i + 1);
@@ -1383,7 +1399,7 @@
           throw new Error('날짜 불일치: 요청 ' + dateIso + ' / 응답 ' + data.requestedDate);
         }
         if (isoDate(state.selectedDate) !== dateIso) { state.afterLoad = null; updatePrintButton(); return; }
-        data.__at = Date.now(); state.rawCache[dateIso] = data;
+        data.__at = Date.now(); state.rawCache[dateIso] = data; state.lastLoadFresh = !!fresh;
         try { localStorage.setItem('ps_lastgood_' + dateIso, JSON.stringify({ at: Date.now(), data: data })); } catch (e) {}
         applyRawData(data, dateIso);
         setConn('ok', 'connOk', { time: hhmm(data.__at) });
@@ -3351,15 +3367,20 @@
     preparePrint(mainPrintAction);
   });
   function preparePrint(fn) {
-    if (state.isLoading) return;
     btnPrintMain.disabled = true;
     printBtnLabel.textContent = '최신 데이터 확인 중...';
     var verCheck = window.__psCheckNewVersion ? window.__psCheckNewVersion() : Promise.resolve(false);
     verCheck.then(function (newer) {
       if (newer) { updatePrintButton(); return; } // 큰 업데이트 안내창이 떠 있다 - 새로고침 후 인쇄
-      if (dataAgeMs() < 180000) { updatePrintButton(); fn(); return; }
-      state.afterLoad = function () { updatePrintButton(); if (canPrint()) fn(); };
-      loadDayData(true);
+      if (dataAgeMs() < 180000 && !state.isLoading) { updatePrintButton(); fn(); return; }
+      // 지금 불러오는 중이면(처음 열 때 지난번 데이터를 먼저 보여 주는 동안 등) 끝나기를 기다렸다가,
+      // 그 조회가 서버 기억본을 쓴 것이면 한 번 더 새로 읽고 나서 인쇄한다. 실패하면 이전 데이터로 진행한다(경고는 이미 떠 있다).
+      var after = function (ok) {
+        if (ok && !state.lastLoadFresh) { state.afterLoad = after; loadDayData(true, true); return; }
+        updatePrintButton(); if (canPrint()) fn();
+      };
+      state.afterLoad = after;
+      if (!state.isLoading) loadDayData(true, true);
     });
   }
   function mainPrintAction() {

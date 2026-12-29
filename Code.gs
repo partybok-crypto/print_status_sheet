@@ -324,6 +324,7 @@ function clearScheduleCaches_() {
     keys.push("closers:" + iso, "opener:" + iso, "washWriter:" + iso);
   }
   CacheService.getScriptCache().removeAll(keys);
+  clearDayCaches_();
   return keys.length;
 }
 
@@ -460,7 +461,34 @@ function cellStr_(v) {
 // "거래처" 시트에서 요일별 코스/기사 배정표를 한 번에 읽어
 // { 업체코드: { course, driver } } 형태로 반환한다 (해당 요일 컬럼만).
 // =============================================
+// 응답 속도: 「거래처」 시트(300여 줄×35열)를 매번 읽으면 0.5~1초가 걸려, 요일별 결과를 5분 기억한다.
+// 「거래처」를 고치면 onEditTodayDrivers가 바로 지운다(clearDayCaches_).
+const TRADE_MAP_CACHE_SEC = 300;
+const DAY_CACHE_SEC = 300;
+
 function buildTradeAssignmentMap_(weekday) {
+  var ck = "trade:" + weekday, cache = null;
+  try {
+    cache = CacheService.getScriptCache();
+    var hit = cache.get(ck);
+    if (hit) return JSON.parse(hit);
+  } catch (e0) {}
+  var m = buildTradeAssignmentMapUncached_(weekday);
+  try { if (cache) cache.put(ck, JSON.stringify(m), TRADE_MAP_CACHE_SEC); } catch (e1) {}
+  return m;
+}
+
+// 현황지 응답·배정표 기억을 지운다. 「세탁물 현황」·「거래처」·일정표를 고쳤을 때 부른다.
+function clearDayCaches_() {
+  var base = parseIsoDate_(Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd"));
+  var keys = [];
+  for (var i = -3; i <= 10; i++) keys.push("day:" + toIsoDate_(new Date(base.getFullYear(), base.getMonth(), base.getDate() + i)));
+  ["화", "수", "목", "금", "토", "일"].forEach(function (w) { keys.push("trade:" + w); });
+  try { CacheService.getScriptCache().removeAll(keys); } catch (e) {}
+  return keys.length;
+}
+
+function buildTradeAssignmentMapUncached_(weekday) {
   var courseCol = TRADE_COURSE_COL[weekday];
   var driverCol = TRADE_DRIVER_COL[weekday];
   var map = {};
@@ -874,8 +902,30 @@ function doPost(e) {
       if (!WEEKDAY_FULL_NAME[weekday]) {
         return jsonOutput_({ success: false, message: "요일 값이 올바르지 않습니다." });
       }
-      var data = buildDayData_(weekday, body.date ? String(body.date).trim() : "");
+      var reqDate = body.date ? String(body.date).trim() : "";
+      var dayKey = reqDate ? ("day:" + reqDate) : "", dayCache = null;
+      // 같은 날짜를 5분 안에 다시 부르면 시트를 읽지 않고 기억해 둔 응답을 돌려준다. 화면이 fresh:true를 보내면(인쇄 직전·다시 시도) 건너뛴다.
+      if (dayKey) {
+        try {
+          dayCache = CacheService.getScriptCache();
+          if (!body.fresh) {
+            var dayHit = dayCache.get(dayKey);
+            if (dayHit) {
+              var cached = JSON.parse(dayHit);
+              if (cached && cached.requestedDate === reqDate && cached.weekday === weekday) {
+                cached.fromCache = true;
+                cached.queryMs = Date.now() - startedAt;
+                return jsonOutput_(cached);
+              }
+            }
+          }
+        } catch (eDay) {}
+      }
+      var data = buildDayData_(weekday, reqDate);
       data.queryMs = Date.now() - startedAt;
+      if (dayCache && data.success && !data.closedDay) {
+        try { dayCache.put(dayKey, JSON.stringify(data), DAY_CACHE_SEC); } catch (ePut) {} // 100KB 넘으면 저장 안 하고 넘어간다
+      }
       return jsonOutput_(data);
     }
 

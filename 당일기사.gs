@@ -75,6 +75,8 @@ function driverNameOnly_(raw) {
 function onEditTodayDrivers(e) {
   if (!e || !e.range) return;
   var sheetName = e.range.getSheet().getName();
+  // 현황지 조회 응답은 5분 기억해 두므로, 「세탁물 현황」·「거래처」를 어디든 고치면 바로 지운다(당일 기사 기록과 별개).
+  if (sheetName === WEB_SHEET_NAME || sheetName === TRADE_SHEET_NAME) clearDayCaches_();
   var c1 = e.range.getColumn(), c2 = e.range.getLastColumn();
   var hits = function (from, to) { return c1 <= to && c2 >= from; };
   var relevant =
